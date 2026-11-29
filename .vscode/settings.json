@@ -1,0 +1,17 @@
+{
+    // A terminal that loads the VS 2022 C++ compiler, so nvcc works in it.
+    "terminal.integrated.profiles.windows": {
+        "CUDA (VS 2022)": {
+            "path": "${env:windir}\\System32\\cmd.exe",
+            "args": ["/k", "D:\\Visual Studio\\VC\\Auxiliary\\Build\\vcvars64.bat"],
+            "icon": "chip"
+        }
+    },
+    // Use it by default for new terminals in this folder.
+    "terminal.integrated.defaultProfile.windows": "CUDA (VS 2022)",
+    // Treat .cu files as C++ for syntax colouring.
+    "files.associations": {
+        "*.cu": "cuda-cpp",
+        "*.cuh": "cuda-cpp"
+    }
+}

@@ -1,0 +1,16 @@
+{
+    // Tells the VS Code C/C++ extension where headers are, so
+    // #include "cuda_utils.cuh" doesn't get a red squiggle.
+    "configurations": [
+        {
+            "name": "CUDA",
+            "includePath": [
+                "${workspaceFolder}/include",
+                "${env:CUDA_PATH}/include"
+            ],
+            "intelliSenseMode": "windows-msvc-x64",
+            "cppStandard": "c++17"
+        }
+    ],
+    "version": 4
+}

@@ -32,6 +32,7 @@ C[out_idx] = val;
 - Each thread reads its whole row of A and column of B from global memory
 - Coalescing is fine: neighbouring threads read neighbouring `B[n*P + p]`, and the same `A[m*N + n]` (broadcast)
 - Speed: ~577ms (timer label in code says `gpu_matrix_multiply`, kernel launched is `gpu_matrix_advanced`)
+![alt text](image/image_0.png)
 
 **Version 2: gpu_matrix_ultimate (2D blocks + shared-memory tiling)**
 ```cpp
@@ -53,6 +54,8 @@ if (row < M && col < P) C[row*P + col] = val;
 - Launch: `dim3 threads(16, 16)`, `dim3 blocks((P+15)/16, (M+15)/16)`: x = columns, y = rows
 - Pattern: load tile → sync → compute from shared → sync
 - Speed: ~68ms
+
+![alt text](image/image_1.png)
 
 **Results (best of 2, kernel time only)**
 

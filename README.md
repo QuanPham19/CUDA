@@ -1,3 +1,54 @@
+# 06 Dec 2026 (CUDA: Ultimate Kernel Deep Dive)
+
+**Overview: what is it doing?**
+- **Input**
+    - `A`, `B`, `C`, `M = 2000`, `N = 3000`, `P = 1000`
+    - Block of threads (2D): `(16, 16)`
+    - Grid of blocks: `(ceil(1000 / 16), ceil(2000 / 16)) = (63, 125)`
+- **Built-in**
+    - `threadIdx.x`, `threadIdx.y` → which thread in the block (0–15)
+    - `blockIdx.x`, `blockIdx.y` → which block in the grid (0–62, 0–124)
+    - `blockDim.x`, `blockDim.y` → size of a block `(16, 16)`
+    - `gridDim` → size of the grid `(63, 125)`
+    - `__shared__` → fast memory shared by the 256 threads of a block
+    - `__syncthreads()` → barrier synchronizing the threads of a block
+- **Output**
+    - Results written to `C` in global memory (the kernel returns nothing), one value per thread coordinate
+
+**What does each thread own?**
+- One output value `C[row][col]`, written once at the end
+- One slot in each shared tile `As`, `Bs` (no overlap between threads of a block)
+
+**What does each block own?**
+- A 16 × 16 region of `C` (256 outputs)
+- Its own shared memory tiles `As`, `Bs` (every block has its own copy)
+
+**How many are launched?**
+- Blocks: 63 × 125 = 7,875
+- Threads: 7,875 × 256 = 2,016,000
+- `C` has 2,000,000 values, so 16,000 threads have no output
+
+**How many run concurrently?**
+- Resident (interleaved): ~10,000 threads
+- Executing at any instant: ~640 threads
+
+**Why is writing to shared memory `As`, `Bs` safe?**
+- Each block owns a 16 × 16 region of `C`, and also its own `As`, `Bs`
+- Inside a block, each thread has a unique slot to write
+- `__syncthreads()` prevents reading before `As`, `Bs` are complete
+- Step `t` inside a block:
+    - A tile = `A[the block's 16 rows][columns 16t … 16t+15]` ← slides RIGHT along A
+    - B tile = `B[rows 16t … 16t+15][the block's 16 columns]` ← slides DOWN along B
+
+**Why is it faster than the advanced version?**
+- Threads mostly read from shared memory (fast) instead of global memory (slow)
+- **Advanced:** 256 cooks, each running to the fridge for every single ingredient they need, often something their neighbour just fetched
+- **Ultimate:** 256 cooks share one table (shared memory). For each step:
+    1. Clear the table
+    2. Each cook brings one item from the fridge (no overlap)
+    3. Wait until the table is fully stocked
+    4. Every cook works from the same table
+
 # 29 Nov 2026 (CUDA: Matrix Multiplication)
 
 **Problem statement**

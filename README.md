@@ -1,3 +1,62 @@
+# 07 Dec 2026 (CUDA: Regtile Kernel Deep Dive)
+
+**Overview: what is it doing?**
+- **Input**
+    - `A`, `B`, `C`, `M = 2000`, `N = 3000`, `P = 1000`
+    - Block of threads (1D): 256
+    - Grid of blocks (2D): `(ceil(1000 / 64), ceil(2000 / 64)) = (16, 32)`
+- **Built-in**
+    - `threadIdx.x` → which thread in the block (0-255)    
+    - `blockIdx.x`, `blockIdx.y` → which block in the grid (0–15, 0–31)
+    - `blockDim.x` → size of a block `(256)`
+    - `gridDim` → size of the grid `(16, 32)`
+- **Output**
+    - Results written to `C` in global memory (the kernel returns nothing), 16 values per thread coordinate
+
+**What does each thread own?**
+- A 4 × 4 region of `C` (16 outputs), written once at the end
+- Its share of the cooperative load: 2 slots of `As` and 2 slots of `Bs` per step
+- Private registers:
+    - `acc[4][4]` → 16 running sums, one per output
+    - `aReg[4]` → 4 values of A (its 4 rows, current k)
+    - `bReg[4]` → 4 values of B (its 4 columns, current k)
+
+**What does each block own?**
+- A 64 × 64 region of `C` (4,096 outputs = 256 threads × 16)
+- Its own shared tiles `As` and `Bs` (2 × 64 × 8 floats = 4 KB)
+
+**What is the difference compared to ultimate version?**
+- Similar: a block will copy from A, B to As, Bs
+    - ultimate: copy 16x16 region
+    - regtile: copy 64x8 region
+- Difference:
+    - Each thread works out which 4x4 it owns in 64x64
+        - tRow = `threadIdx.x / 16` -> owning rows: (tRow * 4) to (tRow * 4 + 3)
+        - tCol = `threadIdx.x % 16` -> owning cols: (tCol * 4) to (tCol * 4 + 3)
+        - tRow, tCol takes value from 0-15
+    - Copy 4 values from `As` to `aReg` (column vector) and `Bs` to `bReg` (row vector)
+    - Accumulate to `acc[4][4]` partially
+ ```
+ # Regtile version (8 fetches for 16 ops)
+  col of A (right)  row of B (down)        perform 16 products
+   aReg[0]                         a0·b0  a0·b1  a0·b2  a0·b3
+   aReg[1]   ×  [b0 b1 b2 b3]  =   a1·b0  a1·b1  a1·b2  a1·b3
+   aReg[2]                         a2·b0  a2·b1  a2·b2  a2·b3
+   aReg[3]                         a3·b0  a3·b1  a3·b2  a3·b3
+
+ # Ultimate version (8 fetches for 4 ops)
+  row of A                                      col of B      only obtain 4 products
+                                                Bs[0, 0]
+ As[0, 0] As[0, 1] As[0, 2] As[0, 3]     ×      Bs[1, 0]   =    C[0, 0]
+                                                Bs[2, 0]
+                                                Bs[3, 0]    
+```
+**Why it is faster than ultimate version?**
+- Uses the (column of A) × (row of B) view: each k is an outer product, so each value loaded into registers is reused 4 times
+    - ultimate: 32 shared reads for 16 multiply-adds (2 per multiply-add, each value used once)
+    - regtile: 8 shared reads for 16 multiply-adds (0.5 per multiply-add)
+- Bigger block tile (64 × 64 vs 16 × 16): each value fetched from global memory is reused by 64 outputs instead of 16
+
 # 06 Dec 2026 (CUDA: Ultimate Kernel Deep Dive)
 
 **Overview: what is it doing?**

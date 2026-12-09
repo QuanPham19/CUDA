@@ -1,3 +1,105 @@
+# 09 Dec 2026 (CUDA: Histogram Building)
+
+**Problem statement**
+- Same as the 11 Oct OpenMP session: N values in [0, B), output `hist[b]` = count of value b
+- Settings: N = 1e8 + 100 (deliberately NOT a multiple of 256, to exercise the partial last block), B = 256, uniform random data (seed 42)
+- Reference: OpenMP `histogram_local` (private histogram per thread + critical merge)
+
+**Version 0: histogram_gpu (global atomics)**
+```cpp
+int id = blockIdx.x * blockDim.x + threadIdx.x;
+if (id >= N) return;                    // fine here: no __syncthreads in this kernel
+atomicAdd(&hist[data[id]], 1);
+```
+- 1 thread per element, 256 threads per block, `ceil(N / 256)` blocks
+- GPU equivalent of OpenMP `#pragma omp atomic` (not `critical`)
+- Speed: ~47ms, slower than the CPU's ~15–25ms
+- Limit: atomic throughput, not bandwidth (400 MB in 47ms ≈ 8 GB/s)
+    - Global atomics are executed in L2; same address is serialized; only 256 addresses → long queues
+- Not a fair comparison with `histogram_local`: v0 is the naive atomic version, CPU local is privatized
+
+**critical vs atomic**
+
+| | `#pragma omp critical` | `atomicAdd` / `#pragma omp atomic` |
+|---|---|---|
+| Protects | A block of code | One memory location (read-add-write) |
+| How | Lock: one thread in the block at a time | Single hardware instruction |
+| Different addresses | Still serialized | Run in parallel; same address serialized |
+
+- Atomic costs more than a normal add in two ways:
+    - Per operation: must complete as one indivisible unit, can't overlap like a normal `+=` (x86: `lock` prefix, also a memory fence)
+    - Contention: same address → queued, one at a time
+- CUDA has no `critical`; locks on a GPU risk deadlock (threads of a warp execute together)
+- What matters most: WHERE the synchronization sits (CPU local: once per thread at the merge; GPU v0: every element, in the hot loop)
+
+**Version 1: histogram_gpu_local (shared histogram per block, 1 element per thread)**
+```cpp
+constexpr int NUM_BINS = 256;
+__shared__ int local_hist[NUM_BINS];
+
+for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) local_hist[b] = 0;   // 1. zero
+__syncthreads();
+if (id < N) atomicAdd(&local_hist[data[id]], 1);                               // 2. count
+__syncthreads();
+for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x)                       // 3. merge
+    atomicAdd(&hist[b], local_hist[b]);
+```
+- Speed: ~15.6ms (~3x over v0)
+- Each block has its own copy of `local_hist` → ~40 resident blocks update ~40 separate histograms; shared atomics are on-chip and cheap
+- Bugs hit on the way:
+    - `__shared__ int local_hist[B]`: shared array size must be a compile-time constant (use `constexpr`, a template, or dynamic `extern __shared__` with size as 3rd launch parameter)
+    - `__shared__ ... = {0}`: initializers not allowed on shared variables → zero cooperatively + `__syncthreads()`
+    - Early `return` before `__syncthreads()`: undefined behaviour, and returned threads skip their share of cooperative work (their bins never merged)
+    - Merge by element (`atomicAdd(&hist[bin], local_hist[bin])` per thread): a bin hit k times added k times → k × k. Merge must be by bin: thread t merges bin t, each bin exactly once per block
+    - Hidden by N = 1e8 (a multiple of 256: no partial block). Lesson: always test an N that is NOT a multiple of the block size
+- A thread's role changes per phase: owner of bin t (zero, merge), reader of element id (count). Same as radix sort's phases in OpenMP, separated by barriers
+
+**Version 2: histogram_gpu_advanced (shared histogram + grid-stride loop)**
+```cpp
+int nthread = blockDim.x * gridDim.x;          // total threads in the GRID
+for (int i = id; i < N; i += nthread)
+    atomicAdd(&local_hist[data[i]], 1);
+```
+- Launch a fixed number of blocks (400 in the code), each thread handles id, id + total, id + 2·total, …
+- Bug hit: stride `blockDim.x` (threads per block) → blocks overlap, elements counted several times. Stride must be the whole grid
+- Speed: ~8.3ms (~5.7x over v0, ~1.9x over v1)
+
+**Why fewer blocks is faster**
+- Shared atomics: always N in total (one per element), whatever the block count
+- Per-block overhead (zero + 2 barriers + 256 global atomics in the merge) is paid once per block:
+
+| | v1: 390,626 blocks | v2: hundreds of blocks |
+|---|---|---|
+| Shared atomics | 100M | 100M |
+| Global atomics in merge | ~100M | ~100K |
+
+- The GPU only runs ~40 blocks at a time anyway: launching more doesn't add parallelism, it adds waves of overhead
+- Lower limit: enough blocks to fill every SM (≥ resident capacity, a few times more for the tail)
+
+**Why interleaved (grid-stride), not contiguous chunks per thread**
+- The unit that reads memory together is the WARP (32 threads, same instruction)
+- Grid-stride: threads 0–31 read data[0..31] → 128 bytes, 1 transaction (coalesced)
+- Contiguous chunks of K: threads read data[0], data[K], data[2K], … → 32 separate transactions per instruction; lines evicted before the thread comes back (small L1, thousands of threads)
+- Opposite of OpenMP: on the CPU one thread streams through time (contiguous chunk + prefetcher); on the GPU contiguous data goes to neighbouring threads
+
+**Results (best of 5)**
+
+| Version | Time | vs v0 |
+|---|---|---|
+| CPU OpenMP `histogram_local` | ~15–28ms (noisy) | — |
+| v0 global atomics | ~47.4ms | 1.0x |
+| v1 shared histogram, 1 element/thread | ~15.6ms | ~3.0x |
+| v2 shared histogram + grid-stride | ~8.3ms | ~5.7x |
+
+*Laptop: NVIDIA GeForce MX350 (~56 GB/s). Kernel time only, excludes the 400 MB host → device copy.*
+
+**Moral of the story**
+- Privatize at the level where memory is fast and private: per thread on the CPU (cache), per block on the GPU (shared memory)
+- Synchronization belongs outside the hot loop: merge once per block, not once per element
+- Size the grid for the hardware (blocks the GPU can hold), not for the data
+- Map neighbouring data to neighbouring threads (coalescing)
+- Every thread must reach every `__syncthreads()`; guard work with `if`, should not use `return`
+
 # 07 Dec 2026 (CUDA: Regtile Kernel Deep Dive)
 
 **Overview: what is it doing?**

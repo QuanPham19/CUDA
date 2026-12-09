@@ -47,7 +47,7 @@ __global__ void histogram_gpu(int* data, int N, int* hist, int B) {
     atomicAdd(&hist[bin], 1);            
 }
 
-// Version 1: each block owns a shared local histogram
+// Version 1: each thread owns 1 element, each block owns a shared local histogram
 constexpr int NUM_BINS = 256;
 __global__ void histogram_gpu_local(int* data, int N, int* hist, int B) {
     // 1 local histogram per block, shared by all threads
@@ -77,7 +77,45 @@ __global__ void histogram_gpu_local(int* data, int N, int* hist, int B) {
     // need all threads to finish
     __syncthreads();
 
-    // atomic add to global histogram
+    // atomic add to global histogram co-operatively
+    for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x)
+        atomicAdd(&hist[b], local_hist[b]);
+}
+
+// Version 2: each thread owns a few element, each block owns a shared local histogram
+__global__ void histogram_gpu_advanced(int* data, int N, int* hist, int B) {
+        // 1 local histogram per block, shared by all threads
+    __shared__ int local_hist[NUM_BINS];
+
+    // zero local histogram co-operatively before reading data array
+    // example: 
+    // - blockDim.x = 256 -> thread 0 only fill b=0
+    // - blockDim.x = 128 -> thread 0 will fill b=0 and b=128
+    // - this is needed for accuracy in case blockDim.x not 256
+    for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x)
+        local_hist[b] = 0;
+    __syncthreads();
+
+    // mapping (thread, block) position to index in data
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+
+    // each thread owns element: id, id + num_thread, id + 2*num_thread etc
+    if (id < N) {
+        // assigning total number of threads = blockDim * gridDim
+        int nthread = blockDim.x * gridDim.x;
+
+        // looping to find bin value
+        for (int i = id; i < N; i += nthread) {
+            int bin = data[i];
+            // atomic add to local histogram
+            atomicAdd(&local_hist[bin], 1);  
+        }
+    };                 
+    
+    // need all threads to finish
+    __syncthreads();
+
+    // atomic add to global histogram co-operatively
     for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x)
         atomicAdd(&hist[b], local_hist[b]);
 }
@@ -139,6 +177,20 @@ int main() {
         {
             ScopedGpuTimer t{"histogram_gpu v1 (local histogram per block)"};
             histogram_gpu_local<<<blocks, threads>>>(d_data, N, d_hist, B);
+            CHECK(cudaGetLastError());
+        }
+        CHECK(cudaMemcpy(hist_gpu.data(), d_hist, B * sizeof(int), cudaMemcpyDeviceToHost));
+
+        // Exact bin-by-bin check (integer counts)
+        ok = (hist_gpu == hist);
+        cout << "GPU matches CPU: " << (ok ? "yes" : "NO") << endl;
+
+        // GPU version 2
+        fill(hist_gpu.begin(), hist_gpu.end(), 0);
+        CHECK(cudaMemset(d_hist, 0, B * sizeof(int)));       // zero the histogram on the GPU
+        {
+            ScopedGpuTimer t{"histogram_gpu v2 (each thread owns several elements)"};
+            histogram_gpu_advanced<<<400, threads>>>(d_data, N, d_hist, B);
             CHECK(cudaGetLastError());
         }
         CHECK(cudaMemcpy(hist_gpu.data(), d_hist, B * sizeof(int), cudaMemcpyDeviceToHost));
